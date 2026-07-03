@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# Виртуальные окружения
+.venv/
+venv/
+env/
+
+# Артефакты (генерируются пайплайном/обучением)
+outputs/
+*.pt
+*.pth
+
+# Датасет и большие изображения (лежат вне репозитория)
+data/
+*.tif
+*.tiff
+
+# Локальные секреты Streamlit
+.streamlit/secrets.toml
+
+# Инструментальные
+.claude/
+
+# ОС/редактор
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

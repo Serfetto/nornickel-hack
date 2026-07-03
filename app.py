@@ -1,0 +1,274 @@
+# -*- coding: utf-8 -*-
+"""
+Интерфейс анализа шлифов руды (Этап 8, Streamlit).
+
+Две вкладки:
+  1) Одиночный снимок — пиксельная сегментация фаз (🟩 обычные / 🟥 тонкие /
+     🟦 тальк) + сорт руды + метрики + выгрузка PDF/CSV.
+  2) Панорама — потоковый обзор: карта сортов по тайлам 256px. Клик по карте
+     разворачивает конкретный тайл 256px: оригинал + маска фаз + сорт CNN.
+
+Запуск:  python -m streamlit run app.py
+"""
+import hashlib
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+import cv2
+import numpy as np
+import streamlit as st
+import torch
+from PIL import Image
+from streamlit_image_coordinates import streamlit_image_coordinates
+
+Image.MAX_IMAGE_PIXELS = None
+
+from src.pipeline import (analyze, load_model, GRADE_RU, talc_regions,
+                          COL_ORD, COL_FINE, COL_TALC)
+from src.panorama import analyze_panorama
+from src.report.report import build_pdf, write_csv, save_panorama_report, METRIC_LABELS
+from src.preprocess.preprocess import apply_clahe, flatten_background
+from src.sulfide.segment import segment_sulfide
+from src.magnetite.segment import segment_magnetite
+from src.talc.segment import segment_talc
+from src.intergrowth.dataset import IMAGENET_MEAN, IMAGENET_STD
+
+WEIGHTS_DEFAULT = str(ROOT / "outputs" / "models" / "grade_effb0.pt")
+TILE, INP = 256, 224
+GRADE_COLOR = {"рядовая": "#25a244", "труднообогатимая": "#e5383b",
+               "оталькованная": "#2563eb"}
+
+st.set_page_config(page_title="Анализ шлифов руды", layout="wide",
+                   page_icon="🪨")
+
+
+# ----------------------------------------------------------------------------- utils
+@st.cache_resource(show_spinner="Загрузка модели…")
+def get_model(path):
+    return load_model(path)
+
+
+def rgb(x):
+    return cv2.cvtColor(x, cv2.COLOR_BGR2RGB)
+
+
+def grade_badge(grade):
+    c = GRADE_COLOR.get(grade, "#666")
+    st.markdown(
+        f"<div style='display:inline-block;padding:6px 16px;border-radius:8px;"
+        f"background:{c};color:#fff;font-size:22px;font-weight:700'>"
+        f"{grade.upper()}</div>", unsafe_allow_html=True)
+
+
+@st.cache_data(show_spinner=False)
+def run_panorama(path, key, _model):
+    return analyze_panorama(path, _model, log=lambda *a, **k: None)
+
+
+def metrics_table(metrics):
+    rows = {lbl: metrics[k] for k, lbl in METRIC_LABELS if k in metrics}
+    st.dataframe({"Метрика": list(rows), "Значение": list(rows.values())},
+                 hide_index=True, use_container_width=True)
+
+
+# ----------------------------------------------------------------------------- sidebar
+st.sidebar.title("🪨 Анализ шлифов руды")
+st.sidebar.caption("Норникель · классификация сортов + сегментация фаз")
+weights = st.sidebar.text_input("Веса модели", value=WEIGHTS_DEFAULT)
+if not Path(weights).exists():
+    st.sidebar.error("Файл весов не найден")
+    st.stop()
+model = get_model(weights)
+st.sidebar.success(f"Модель загружена · {model._device}")
+st.sidebar.caption("Классы: " + ", ".join(GRADE_RU[c] for c in model._classes))
+
+tab_single, tab_pano = st.tabs(["📷 Одиночный снимок", "🗺️ Панорама"])
+
+
+# ----------------------------------------------------------------------------- single
+with tab_single:
+    up = st.file_uploader("Микрофото шлифа", type=["jpg", "jpeg", "png"],
+                          key="single_up")
+    if up:
+        arr = np.frombuffer(up.read(), np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        with st.spinner("Анализ…"):
+            res = analyze(bgr, up.name, model)
+
+        c1, c2 = st.columns([1, 2])
+        with c1:
+            st.write("**Сорт руды:**")
+            grade_badge(res.grade)
+        c2.info(res.conclusion)
+
+        cols = st.columns(3)
+        cols[0].image(rgb(res.proc), caption="После предобработки",
+                      use_container_width=True)
+        cols[1].image(rgb(res.overlay),
+                      caption="Маски: 🟩 обычные · 🟥 тонкие · 🟦 тальк",
+                      use_container_width=True)
+        cols[2].image(rgb(res.heatmap),
+                      caption="Уверенность CNN (тонкие срастания)",
+                      use_container_width=True)
+
+        st.subheader("Метрики")
+        metrics_table(res.metrics)
+
+        st.subheader("Вероятности сортов")
+        for k, v in sorted(res.grade_probs.items(), key=lambda x: -x[1]):
+            st.write(f"{k} — {v * 100:.1f}%")
+            st.progress(float(v))
+
+        tmp = Path(tempfile.mkdtemp())
+        pdf = tmp / "report.pdf"; build_pdf(res, pdf)
+        csv = tmp / "metrics.csv"; write_csv([res], csv)
+        stem = Path(up.name).stem
+        d1, d2 = st.columns(2)
+        d1.download_button("⬇️ Скачать PDF-отчёт", pdf.read_bytes(),
+                           file_name=f"{stem}_report.pdf", mime="application/pdf")
+        d2.download_button("⬇️ Скачать CSV-метрики", csv.read_bytes(),
+                           file_name=f"{stem}_metrics.csv", mime="text/csv")
+    else:
+        st.caption("Загрузите снимок — получите сорт, маску фаз, метрики и отчёт.")
+
+
+# ----------------------------------------------------------------------------- panorama
+def tile_mask(path, gx, gy, pv, classes):
+    """Маска фаз тайла. Нормализуем в КОНТЕКСТЕ плиты (как обзор панорамы),
+    сорт и tonкость берём из СОХРАНЁННЫХ вероятностей pv -> результат совпадает
+    с цветом тайла на обзорной карте."""
+    im = Image.open(path)
+    W, H = im.size
+    CTX = 2048
+    cx0 = int(np.clip(gx + TILE // 2 - CTX // 2, 0, max(0, W - CTX)))
+    cy0 = int(np.clip(gy + TILE // 2 - CTX // 2, 0, max(0, H - CTX)))
+    cw, ch = min(CTX, W - cx0), min(CTX, H - cy0)
+    ctx_bgr = cv2.cvtColor(np.asarray(im.crop((cx0, cy0, cx0 + cw, cy0 + ch))
+                                      .convert("RGB")), cv2.COLOR_RGB2BGR)
+    proc = apply_clahe(flatten_background(ctx_bgr))
+    lx, ly = gx - cx0, gy - cy0
+    tile = proc[ly:ly + TILE, lx:lx + TILE]
+    raw = ctx_bgr[ly:ly + TILE, lx:lx + TILE]
+
+    sulf, _ = segment_sulfide(tile)
+    mag, _ = segment_magnetite(tile, sulfide=sulf)
+    talc, _ = segment_talc(tile, sulfide=sulf, magnetite=mag)
+
+    i_ord, i_ref = classes.index("ordinary"), classes.index("refractory")
+    fr = pv[i_ref] / max(1e-6, pv[i_ord] + pv[i_ref])       # тонкость из pv
+    grade_key = classes[int(np.argmax(pv))]
+    talc_reg = talc_regions(talc)
+    if grade_key != "talcose":               # тальк рисуем ТОЛЬКО на оталькованных
+        talc_reg = np.zeros_like(talc_reg)   # тёмная матрица ≠ тальк (см. Айназ)
+
+    fine = (sulf > 0) & (fr >= 0.5)
+    ordi = (sulf > 0) & (fr < 0.5)
+    talc_only = (talc_reg > 0) & (sulf == 0)
+    ov = tile.copy()
+    for sel, col in [(ordi, COL_ORD), (fine, COL_FINE), (talc_only, COL_TALC)]:
+        c = np.zeros_like(tile); c[:] = col
+        ov[sel] = (0.5 * ov[sel] + 0.5 * c[sel]).astype(np.uint8)
+    return raw, ov
+
+
+def show_tile(path, gx, gy, pv, classes):
+    """Разбор тайла по СОХРАНЁННЫМ вероятностям обзора (без пересчёта)."""
+    probs = {GRADE_RU[c]: float(pv[i]) for i, c in enumerate(classes)}
+    top = max(probs, key=probs.get)
+    raw, ov = tile_mask(path, gx, gy, pv, classes)
+
+    st.markdown(f"#### Тайл 256px @ ({gx}, {gy})")
+    grade_badge(top)
+    cols = st.columns([1, 1, 1])
+    cols[0].image(rgb(raw), caption="Оригинал тайла", use_container_width=True)
+    cols[1].image(rgb(ov),
+                  caption="Маска: 🟩 обычные · 🟥 тонкие · 🟦 тальк",
+                  use_container_width=True)
+    with cols[2]:
+        st.write("**Вероятности сортов** (как на карте)")
+        for k, v in sorted(probs.items(), key=lambda x: -x[1]):
+            st.write(f"{k} — {v * 100:.1f}%")
+            st.progress(float(v))
+
+
+with tab_pano:
+    st.caption("Панорамы большие — для файлов >200 МБ надёжнее указать путь, "
+               "а не загружать.")
+    cu = st.columns([3, 4])
+    up_p = cu[0].file_uploader("Панорама", type=["jpg", "jpeg", "png"],
+                               key="pano_up")
+    path_in = cu[1].text_input("…или путь к файлу на диске", value="")
+
+    path, key = None, None
+    if up_p is not None:
+        data = up_p.read()
+        key = hashlib.md5(data).hexdigest()
+        tmp = Path(tempfile.gettempdir()) / f"pano_{key}.jpg"
+        tmp.write_bytes(data)
+        path = str(tmp)
+    elif path_in.strip():
+        p = Path(path_in.strip().strip('"'))
+        if p.exists():
+            path = str(p)
+            key = f"{p}:{p.stat().st_size}"
+        else:
+            st.error("Файл не найден")
+
+    if path:
+        with st.spinner("Потоковый анализ панорамы… (для гигапикселей до ~1 мин)"):
+            result = run_panorama(path, key, model)
+
+        c1, c2 = st.columns([1, 2])
+        with c1:
+            st.write("**Преобладающий сорт:**")
+            grade_badge(result["dominant"])
+            st.caption(f"Сульфиды {result['metrics']['sulfide_pct']}% · "
+                       f"рудных тайлов {result['metrics']['ore_tiles']} · "
+                       f"{result['seconds']} с")
+        with c2:
+            st.write("**Состав по регионам, % рудной площади**")
+            bd = result["breakdown"]
+            st.dataframe({"Сорт": list(bd), "Доля, %": list(bd.values())},
+                         hide_index=True, use_container_width=True)
+
+        st.subheader("Карта сортов · кликните для разбора тайла")
+        st.caption("🟩 рядовая · 🟥 труднообогатимая · 🟦 оталькованная. "
+                   "Серое — безрудная матрица (сорт не назначается).")
+        gmap = rgb(result["grade_map"])
+        ph, pw = gmap.shape[:2]
+        DW = 960
+        disp = cv2.resize(gmap, (DW, max(1, int(ph * DW / pw))))
+        coords = streamlit_image_coordinates(disp, key="panomap")
+
+        if coords:
+            W, H = result["wh"]
+            X = int(coords["x"] / disp.shape[1] * W)
+            Y = int(coords["y"] / disp.shape[0] * H)
+            tiles = result["tiles"]; classes = result["classes"]
+            hit = None
+            if len(tiles):
+                m = ((tiles[:, 0] <= X) & (X < tiles[:, 0] + TILE) &
+                     (tiles[:, 1] <= Y) & (Y < tiles[:, 1] + TILE))
+                idx = np.where(m)[0]
+                if len(idx):
+                    hit = int(idx[-1])       # при перекрытии плит — последний (как на карте)
+            if hit is None:
+                st.info(f"Точка ({X}, {Y}) — безрудная матрица, сорт не назначается. "
+                        "Кликните по цветному тайлу.")
+            else:
+                rec = tiles[hit]
+                show_tile(path, int(rec[0]), int(rec[1]), rec[2:], classes)
+
+        pdf_path = save_panorama_report(result, Path(path).name,
+                                        str(ROOT / "outputs" / "reports"))
+        st.download_button("⬇️ Скачать PDF-отчёт по панораме",
+                           Path(pdf_path).read_bytes(),
+                           file_name=Path(pdf_path).name,
+                           mime="application/pdf")
+    else:
+        st.caption("Загрузите панораму или укажите путь — получите карту сортов "
+                   "с кликабельным разбором по тайлам.")

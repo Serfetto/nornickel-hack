@@ -1,0 +1,7 @@
+[server]
+maxUploadSize = 2000
+headless = true
+
+[theme]
+base = "dark"
+primaryColor = "#e5383b"
