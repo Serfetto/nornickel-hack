@@ -25,6 +25,9 @@ data/
 # Инструментальные
 .claude/
 
+# Машинно-специфичный локальный конфиг (пути к данным)
+configs/dataset.local.yaml
+
 # ОС/редактор
 .DS_Store
 Thumbs.db

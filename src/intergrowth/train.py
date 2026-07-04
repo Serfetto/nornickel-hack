@@ -48,7 +48,7 @@ def macro_f1(y_true, y_pred, nc=NC):
 
 
 @torch.no_grad()
-def evaluate(model, loader, device):
+def evaluate(model, loader, device, nc=NC):
     model.eval()
     tile_true, tile_pred = [], []
     img_prob, img_true = defaultdict(list), {}
@@ -59,14 +59,14 @@ def evaluate(model, loader, device):
         for s, p, t in zip(src, prob, y.tolist()):
             img_prob[s].append(p); img_true[s] = t
     tile_true, tile_pred = np.array(tile_true), np.array(tile_pred)
-    tile_f1, _ = macro_f1(tile_true, tile_pred)
+    tile_f1, _ = macro_f1(tile_true, tile_pred, nc)
 
     srcs = list(img_true)
     it = np.array([img_true[s] for s in srcs])
     ip = np.array([np.mean(img_prob[s], axis=0).argmax() for s in srcs])
-    img_f1, per = macro_f1(it, ip)
+    img_f1, per = macro_f1(it, ip, nc)
     img_acc = float((it == ip).mean())
-    conf = np.zeros((NC, NC), int)
+    conf = np.zeros((nc, nc), int)
     for a, b in zip(it, ip):
         conf[a, b] += 1
     return dict(tile_f1=tile_f1, img_f1=img_f1, img_acc=img_acc,
@@ -74,10 +74,11 @@ def evaluate(model, loader, device):
                 n_img=len(srcs))
 
 
-def class_weights(ds, device):
-    labels = ds.df["label"].map({c: i for i, c in enumerate(CLASS_NAMES)}).values
-    counts = np.bincount(labels, minlength=NC).astype(np.float32)
-    w = counts.sum() / (NC * np.maximum(counts, 1))
+def class_weights(ds, device, classes):
+    nc = len(classes)
+    labels = ds.df["label"].map({c: i for i, c in enumerate(classes)}).values
+    counts = np.bincount(labels, minlength=nc).astype(np.float32)
+    w = counts.sum() / (nc * np.maximum(counts, 1))
     return torch.tensor(w, device=device)
 
 
@@ -93,15 +94,22 @@ def main():
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--out", default="outputs/models")
+    ap.add_argument("--classes", default=",".join(CLASS_NAMES),
+                    help="список сортов через запятую; напр. ordinary,refractory")
+    ap.add_argument("--name", default=None, help="имя файла весов (по умолчанию авто)")
     args = ap.parse_args()
 
+    classes = [c.strip() for c in args.classes.split(",") if c.strip()]
+    nc = len(classes)
+    ckpt_name = args.name or (f"grade_effb0_{nc}cls.pt" if nc != 3 else "grade_effb0.pt")
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"Устройство: {device}  классы: {CLASS_NAMES}")
+    print(f"Устройство: {device}  классы ({nc}): {classes}  -> {ckpt_name}")
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
 
-    tr = TileDataset(args.manifest, "train", size=args.size)
-    va = TileDataset(args.manifest, "val", size=args.size)
-    weights = class_weights(tr, device)
+    tr = TileDataset(args.manifest, "train", size=args.size, classes=classes)
+    va = TileDataset(args.manifest, "val", size=args.size, classes=classes)
+    weights = class_weights(tr, device, classes)
     print(f"веса классов: {weights.cpu().numpy().round(2)}")
     if args.limit:
         tr = Subset(tr, range(min(args.limit, len(tr))))
@@ -113,7 +121,7 @@ def main():
     val = DataLoader(va, args.batch, shuffle=False, num_workers=args.workers,
                      pin_memory=(device == "cuda"))
 
-    model = make_model(dropout=args.dropout).to(device)
+    model = make_model(dropout=args.dropout, num_classes=nc).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.wd)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     crit = nn.CrossEntropyLoss(weight=weights, label_smoothing=0.05)
@@ -130,7 +138,7 @@ def main():
             scaler.scale(loss).backward(); scaler.step(opt); scaler.update()
             running += loss.item()
         sched.step()
-        m = evaluate(model, val, device)
+        m = evaluate(model, val, device, nc)
         print(f"эп {ep:2d}/{args.epochs} loss={running/max(1,len(trl)):.3f} "
               f"tile_f1={m['tile_f1']:.3f} IMG_macroF1={m['img_f1']:.3f} "
               f"acc={m['img_acc']:.3f} per={m['per_f1']} (n={m['n_img']}) "
@@ -140,12 +148,12 @@ def main():
         if m["img_f1"] > best:
             best = m["img_f1"]
             torch.save({"model": model.state_dict(), "arch": "efficientnet_b0",
-                        "classes": CLASS_NAMES, "size": args.size, "metrics": m},
-                       out / "grade_effb0.pt")
+                        "classes": classes, "size": args.size, "metrics": m},
+                       out / ckpt_name)
             print(f"    ↑ сохранил (macroF1={best:.3f})  conf={m['conf']}")
 
-    pd.DataFrame(hist).to_csv(out / "train3_history.csv", index=False)
-    print(f"\nЛучший val image macro-F1: {best:.3f}\nВеса: {out/'grade_effb0.pt'}")
+    pd.DataFrame(hist).to_csv(out / f"train_{nc}cls_history.csv", index=False)
+    print(f"\nЛучший val image macro-F1: {best:.3f}\nВеса: {out/ckpt_name}")
 
 
 if __name__ == "__main__":

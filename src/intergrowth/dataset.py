@@ -47,9 +47,14 @@ def build_transforms(train: bool, size: int = 224):
 
 
 class TileDataset(Dataset):
-    def __init__(self, manifest_csv, split, size=224, train=None):
+    def __init__(self, manifest_csv, split, size=224, train=None, classes=None):
+        # classes=None -> все 3 сорта; список -> оставляем и ремапим только их
+        # (для 2-классовой оси срастаний: ["ordinary", "refractory"]).
+        self.classes = list(classes) if classes else CLASS_NAMES
+        self.label_map = {c: i for i, c in enumerate(self.classes)}
         df = pd.read_csv(manifest_csv)
-        self.df = df[df["split"] == split].reset_index(drop=True)
+        df = df[(df["split"] == split) & (df["label"].isin(self.classes))]
+        self.df = df.reset_index(drop=True)
         self.root = Path(manifest_csv).resolve().parent   # для относительных путей тайлов
         self.tf = build_transforms(train if train is not None else split == "train",
                                    size)
@@ -67,5 +72,5 @@ class TileDataset(Dataset):
         r = self.df.iloc[i]
         img = Image.open(self._resolve(r["tile"])).convert("RGB")
         x = self.tf(img)
-        y = LABELS[r["label"]]
+        y = self.label_map[r["label"]]
         return x, y, r["src"]                         # src — для image-level метрики

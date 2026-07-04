@@ -41,6 +41,45 @@ WEIGHTS_DEFAULT = str(ROOT / "outputs" / "models" / "grade_effb0.pt")
 TILE, INP = 256, 224
 GRADE_COLOR = {"рядовая": "#25a244", "труднообогатимая": "#e5383b",
                "оталькованная": "#2563eb"}
+FEEDBACK_DIR = ROOT / "outputs" / "feedback"     # пул экспертной проверки
+RU2EN = {v: k for k, v in GRADE_RU.items()}
+
+
+def tiles_to_geojson(tiles, classes, tile=TILE):
+    """Тайлы панорамы -> GeoJSON: полигон-квадрат на тайл + сорт и вероятности
+    (доп. пожелание №4, интеграция с ГИС). Координаты — пиксели снимка."""
+    feats = []
+    for rec in tiles:
+        gx, gy = int(rec[0]), int(rec[1]); pv = rec[2:]
+        grade = GRADE_RU[classes[int(np.argmax(pv))]]
+        x0, y0, x1, y1 = gx, gy, gx + tile, gy + tile
+        props = {"grade": grade}
+        props.update({f"p_{classes[i]}": round(float(pv[i]), 3)
+                      for i in range(len(classes))})
+        feats.append({"type": "Feature", "properties": props,
+                      "geometry": {"type": "Polygon", "coordinates":
+                                   [[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]]}})
+    return {"type": "FeatureCollection", "features": feats}
+
+
+def save_feedback(crop_bgr, label_en, src, gx, gy):
+    """Сохраняет исправленный экспертом тайл в набор для дообучения."""
+    import csv
+    import time
+    from src.preprocess.preprocess import imwrite_u
+    d = FEEDBACK_DIR / label_en
+    d.mkdir(parents=True, exist_ok=True)
+    tile_path = d / f"{Path(src).stem}_{gx}_{gy}.jpg"
+    imwrite_u(tile_path, crop_bgr)
+    man = FEEDBACK_DIR / "feedback.csv"
+    new = not man.exists()
+    with open(man, "a", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["tile", "label", "src", "gx", "gy", "ts"])
+        w.writerow([str(tile_path), label_en, src, gx, gy,
+                    time.strftime("%Y-%m-%d %H:%M:%S")])
+    return tile_path
 
 st.set_page_config(page_title="Анализ шлифов руды", layout="wide",
                    page_icon="🪨")
@@ -123,8 +162,21 @@ with tab_single:
             st.write(f"{k} — {v * 100:.1f}%")
             st.progress(float(v))
 
+        # --- Метаданные снимка (доп. пожелание №2) ---
+        from src.preprocess.preprocess import parse_magnification, scale_factor
+        mag = parse_magnification(up.name)
+        with st.expander("🏷️ Метаданные снимка", expanded=False):
+            mm = st.columns(2)
+            mm[0].metric("Увеличение (из имени файла)", f"{mag:.0f}×" if mag else "н/д")
+            mm[1].metric("Масштаб к опорному 10×", f"{scale_factor(up.name):.2f}")
+            deposit = st.text_input("Тип месторождения / участок", key="meta_dep")
+            conditions = st.text_input("Условия съёмки / оператор", key="meta_cond")
+        meta = {"Увеличение": (f"{mag:.0f}×" if mag else "—"),
+                "Тип месторождения": deposit or "—",
+                "Условия съёмки": conditions or "—"}
+
         tmp = Path(tempfile.mkdtemp())
-        pdf = tmp / "report.pdf"; build_pdf(res, pdf)
+        pdf = tmp / "report.pdf"; build_pdf(res, pdf, meta=meta)
         csv = tmp / "metrics.csv"; write_csv([res], csv)
         stem = Path(up.name).stem
         d1, d2 = st.columns(2)
@@ -193,6 +245,22 @@ def show_tile(path, gx, gy, pv, classes):
         for k, v in sorted(probs.items(), key=lambda x: -x[1]):
             st.write(f"{k} — {v * 100:.1f}%")
             st.progress(float(v))
+
+    # --- Режим «экспертной проверки» (доп. пожелание №1, active learning) ---
+    st.markdown("**🔎 Экспертная проверка** — если сорт неверный, укажите верный "
+                "и добавьте тайл в набор для дообучения:")
+    fc = st.columns([3, 1])
+    opts = [GRADE_RU[c] for c in classes]
+    correct = fc[0].radio("Правильный сорт тайла:", opts,
+                          index=opts.index(top), horizontal=True,
+                          key=f"fb_{gx}_{gy}")
+    if fc[1].button("💾 В набор дообучения", key=f"btn_{gx}_{gy}"):
+        p = save_feedback(raw, RU2EN[correct], Path(path).name, gx, gy)
+        st.success(f"Сохранено: {p.name} → «{correct}»")
+    man = FEEDBACK_DIR / "feedback.csv"
+    if man.exists():
+        import pandas as pd
+        st.caption(f"В пуле дообучения: {len(pd.read_csv(man))} тайлов · {FEEDBACK_DIR}")
 
 
 with tab_pano:
@@ -265,10 +333,18 @@ with tab_pano:
 
         pdf_path = save_panorama_report(result, Path(path).name,
                                         str(ROOT / "outputs" / "reports"))
-        st.download_button("⬇️ Скачать PDF-отчёт по панораме",
-                           Path(pdf_path).read_bytes(),
-                           file_name=Path(pdf_path).name,
-                           mime="application/pdf")
+        stem = Path(path).stem
+        dl = st.columns(2)
+        dl[0].download_button("⬇️ PDF-отчёт по панораме",
+                              Path(pdf_path).read_bytes(),
+                              file_name=Path(pdf_path).name,
+                              mime="application/pdf")
+        import json
+        gj = json.dumps(tiles_to_geojson(result["tiles"], result["classes"]),
+                        ensure_ascii=False).encode("utf-8")
+        dl[1].download_button("⬇️ Экспорт GeoJSON (ГИС)", gj,
+                              file_name=f"{stem}_grades.geojson",
+                              mime="application/geo+json")
     else:
         st.caption("Загрузите панораму или укажите путь — получите карту сортов "
                    "с кликабельным разбором по тайлам.")

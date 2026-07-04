@@ -60,6 +60,10 @@ def save_panorama_report(result, name, out_dir):
     gm = out_dir / f"{stem}_grademap.jpg"
     imwrite_u(gm, result["grade_map"])
     imwrite_u(out_dir / f"{stem}_preview.jpg", result["preview"])
+    cm = None
+    if "conf_map" in result:
+        cm = out_dir / f"{stem}_confmap.jpg"
+        imwrite_u(cm, result["conf_map"])
 
     concl = _panorama_conclusion(result, name)
     (out_dir / f"{stem}_report.txt").write_text(concl, encoding="utf-8")
@@ -75,11 +79,12 @@ def save_panorama_report(result, name, out_dir):
         for k, v in result["breakdown"].items():
             w.writerow([k, v])
 
-    _panorama_pdf(result, name, str(gm), out_dir / f"{stem}_report.pdf")
+    _panorama_pdf(result, name, str(gm), out_dir / f"{stem}_report.pdf",
+                  conf_path=str(cm) if cm else None)
     return out_dir / f"{stem}_report.pdf"
 
 
-def _panorama_pdf(result, name, grademap_path, out_path):
+def _panorama_pdf(result, name, grademap_path, out_path, conf_path=None):
     styles = getSampleStyleSheet()
     h1 = ParagraphStyle("h1", parent=styles["Heading1"], fontName=_FONT, fontSize=15)
     h2 = ParagraphStyle("h2", parent=styles["Heading2"], fontName=_FONT, fontSize=12)
@@ -113,12 +118,21 @@ def _panorama_pdf(result, name, grademap_path, out_path):
                         '<font color="#0000dc">■</font> оталькованная):', body),
               Image(grademap_path, width=175 * mm,
                     height=175 * mm * result["grade_map"].shape[0] / result["grade_map"].shape[1])]
+    if conf_path:
+        cm = result["conf_map"]
+        story += [Spacer(1, 5 * mm),
+                  Paragraph("Карта уверенности по тайлам "
+                            '(<font color="#0000dc">■</font> спорно · '
+                            '<font color="#dc0000">■</font> уверенно):', body),
+                  Image(conf_path, width=175 * mm,
+                        height=175 * mm * cm.shape[0] / cm.shape[1])]
     doc.build(story)
     return out_path
 
 
-def build_pdf(result, out_path):
-    """PDF-отчёт по одному снимку: сорт, заключение, метрики, изображения."""
+def build_pdf(result, out_path, meta=None):
+    """PDF-отчёт по одному снимку: сорт, заключение, метрики, изображения.
+    meta — необязательный dict метаданных (масштаб, месторождение, условия)."""
     styles = getSampleStyleSheet()
     h1 = ParagraphStyle("h1", parent=styles["Heading1"], fontName=_FONT, fontSize=15)
     h2 = ParagraphStyle("h2", parent=styles["Heading2"], fontName=_FONT, fontSize=12)
@@ -139,8 +153,12 @@ def build_pdf(result, out_path):
         Paragraph(f"Анализ шлифа: {result.name}", h1),
         Paragraph(f"Сорт руды: <b>{result.grade.upper()}</b>", h2),
         Paragraph(result.conclusion, body),
-        Spacer(1, 6 * mm),
     ]
+    if meta:
+        line = " · ".join(f"{k}: {v}" for k, v in meta.items() if v and v != "—")
+        if line:
+            story.append(Paragraph(f"<i>Метаданные — {line}</i>", body))
+    story.append(Spacer(1, 6 * mm))
 
     rows = [["Метрика", "Значение"]] + \
            [[lbl, str(result.metrics[k])] for k, lbl in METRIC_LABELS]
