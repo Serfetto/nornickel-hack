@@ -4,31 +4,41 @@ __pycache__/
 *.egg-info/
 .ipynb_checkpoints/
 
-# Виртуальные окружения
+# Virtual environments
 .venv/
 venv/
 env/
 
-# Артефакты (генерируются пайплайном/обучением)
-outputs/
+# Local and generated artifacts
 *.pt
 *.pth
+outputs/*
+!outputs/
+!outputs/models/
+!outputs/models/grade_effb0.pt
+!outputs/models/grade_effb0_4cls.pt
+!outputs/models/talc_unet.pt
+outputs/models/*.log
+outputs/models/*.csv
+outputs/models/*.err
 
-# Датасет и большие изображения (лежат вне репозитория)
-data/
+# Dataset: keep only setup instructions in git
+data/*
+!data/
+!data/README.md
 *.tif
 *.tiff
 
-# Локальные секреты Streamlit
+# Local Streamlit secrets
 .streamlit/secrets.toml
 
-# Инструментальные
+# Local assistant/tooling state
 .claude/
 
-# Машинно-специфичный локальный конфиг (пути к данным)
+# Machine-specific dataset config
 configs/dataset.local.yaml
 
-# ОС/редактор
+# OS/editors
 .DS_Store
 Thumbs.db
 .vscode/

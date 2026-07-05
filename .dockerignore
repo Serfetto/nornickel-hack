@@ -1,0 +1,20 @@
+# Keep Docker build context small. The dataset is mounted at runtime.
+.git
+__pycache__/
+**/__pycache__/
+*.pyc
+.venv/
+venv/
+data/
+*.err
+
+# Exclude generated outputs, then include only inference weights.
+outputs/**
+!outputs/
+!outputs/models/
+!outputs/models/grade_effb0.pt
+!outputs/models/grade_effb0_4cls.pt
+!outputs/models/talc_unet.pt
+outputs/models/*.log
+outputs/models/*.csv
+outputs/models/*.err

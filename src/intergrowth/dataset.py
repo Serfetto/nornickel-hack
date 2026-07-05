@@ -16,8 +16,9 @@ from PIL import Image
 from torch.utils.data import Dataset
 from torchvision.transforms import v2
 
-LABELS = {"ordinary": 0, "refractory": 1, "talcose": 2}
-CLASS_NAMES = ["ordinary", "refractory", "talcose"]
+LABELS = {"ordinary": 0, "refractory": 1, "talcose": 2, "background": 3}
+CLASS_NAMES = ["ordinary", "refractory", "talcose"]  # база 3 сорта; background — 4-й
+                                                     # класс подключается через --classes
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 

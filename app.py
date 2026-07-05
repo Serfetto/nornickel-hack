@@ -27,8 +27,8 @@ from streamlit_image_coordinates import streamlit_image_coordinates
 
 Image.MAX_IMAGE_PIXELS = None
 
-from src.pipeline import (analyze, load_model, GRADE_RU, talc_regions,
-                          COL_ORD, COL_FINE, COL_TALC)
+from src.pipeline import (analyze, load_model, load_talc_model, GRADE_RU,
+                          talc_regions, COL_ORD, COL_FINE, COL_TALC)
 from src.panorama import analyze_panorama
 from src.report.report import build_pdf, write_csv, save_panorama_report, METRIC_LABELS
 from src.preprocess.preprocess import apply_clahe, flatten_background
@@ -38,6 +38,7 @@ from src.talc.segment import segment_talc
 from src.intergrowth.dataset import IMAGENET_MEAN, IMAGENET_STD
 
 WEIGHTS_DEFAULT = str(ROOT / "outputs" / "models" / "grade_effb0.pt")
+TALC_WEIGHTS_DEFAULT = str(ROOT / "outputs" / "models" / "talc_unet.pt")
 TILE, INP = 256, 224
 GRADE_COLOR = {"рядовая": "#25a244", "труднообогатимая": "#e5383b",
                "оталькованная": "#2563eb"}
@@ -91,8 +92,33 @@ def get_model(path):
     return load_model(path)
 
 
+@st.cache_resource(show_spinner="Загрузка модели талька…")
+def get_talc_model(path):
+    return load_talc_model(path)
+
+
 def rgb(x):
     return cv2.cvtColor(x, cv2.COLOR_BGR2RGB)
+
+
+def draw_click_grid(disp, W, H, tile=TILE, min_px=16, alpha=0.28):
+    """Наложить сетку тайлов на карту сортов — подсказка «куда можно жать».
+    Линии идут по границам 256px-тайлов (в координатах панорамы), прорежаются,
+    если ячейка на экране мельче min_px."""
+    dh, dw = disp.shape[:2]
+    cell_x = tile * dw / W                       # ширина тайла в пикселях дисплея
+    cell_y = tile * dh / H
+    step = max(1, int(round(min_px / max(1e-6, min(cell_x, cell_y)))))
+    grid = disp.copy()
+    x = cell_x * step
+    while x < dw:
+        cv2.line(grid, (int(x), 0), (int(x), dh), (235, 235, 235), 1)
+        x += cell_x * step
+    y = cell_y * step
+    while y < dh:
+        cv2.line(grid, (0, int(y)), (dw, int(y)), (235, 235, 235), 1)
+        y += cell_y * step
+    return cv2.addWeighted(disp, 1 - alpha, grid, alpha, 0)
 
 
 def grade_badge(grade):
@@ -103,9 +129,34 @@ def grade_badge(grade):
         f"{grade.upper()}</div>", unsafe_allow_html=True)
 
 
+def confidence_level(prob):
+    pct = float(prob) * 100
+    if pct >= 75:
+        return "высокая"
+    if pct >= 55:
+        return "средняя"
+    return "низкая"
+
+
+def confidence_note(prob):
+    level = confidence_level(prob)
+    pct = round(float(prob) * 100)
+    if level == "высокая":
+        return f"{pct}% — высокая: результат можно считать устойчивым."
+    if level == "средняя":
+        return f"{pct}% — средняя: результат рабочий, но лучше проверить глазами."
+    return f"{pct}% — низкая: модель сомневается; нужен экспертный просмотр."
+
+
+def show_confidence(probs):
+    top = max(probs.values()) if probs else 0.0
+    st.caption(f"Уверенность: {confidence_note(top)}")
+
+
 @st.cache_data(show_spinner=False)
-def run_panorama(path, key, _model):
-    return analyze_panorama(path, _model, log=lambda *a, **k: None)
+def run_panorama(path, key, _model, _talc_model=None):
+    return analyze_panorama(path, _model, talc_model=_talc_model,
+                            log=lambda *a, **k: None)
 
 
 def metrics_table(metrics):
@@ -124,6 +175,9 @@ if not Path(weights).exists():
 model = get_model(weights)
 st.sidebar.success(f"Модель загружена · {model._device}")
 st.sidebar.caption("Классы: " + ", ".join(GRADE_RU[c] for c in model._classes))
+talc_model = get_talc_model(TALC_WEIGHTS_DEFAULT)
+st.sidebar.caption("Тальк: " + ("U-Net сегментация" if talc_model
+                                 else "CV-детектор (U-Net не найден)"))
 
 tab_single, tab_pano = st.tabs(["📷 Одиночный снимок", "🗺️ Панорама"])
 
@@ -136,22 +190,26 @@ with tab_single:
         arr = np.frombuffer(up.read(), np.uint8)
         bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         with st.spinner("Анализ…"):
-            res = analyze(bgr, up.name, model)
+            res = analyze(bgr, up.name, model, talc_model=talc_model)
 
         c1, c2 = st.columns([1, 2])
         with c1:
             st.write("**Сорт руды:**")
             grade_badge(res.grade)
+            show_confidence(res.grade_probs)
         c2.info(res.conclusion)
 
         cols = st.columns(3)
         cols[0].image(rgb(res.proc), caption="После предобработки",
                       use_container_width=True)
-        cols[1].image(rgb(res.overlay),
-                      caption="Маски: 🟩 обычные · 🟥 тонкие · 🟦 тальк",
-                      use_container_width=True)
+        cols[1].image(
+            rgb(res.overlay),
+            caption="Маска участков: 🟩 рядовые срастания · "
+                    "🟥 труднообогатимые срастания · 🟦 тальк",
+            use_container_width=True)
         cols[2].image(rgb(res.heatmap),
-                      caption="Уверенность CNN (тонкие срастания)",
+                      caption="Градация CNN: красный=высокая, "
+                              "жёлтый/зелёный=средняя, синий=низкая",
                       use_container_width=True)
 
         st.subheader("Метрики")
@@ -159,7 +217,7 @@ with tab_single:
 
         st.subheader("Вероятности сортов")
         for k, v in sorted(res.grade_probs.items(), key=lambda x: -x[1]):
-            st.write(f"{k} — {v * 100:.1f}%")
+            st.write(f"{k} — {v * 100:.1f}% · {confidence_level(v)}")
             st.progress(float(v))
 
         # --- Метаданные снимка (доп. пожелание №2) ---
@@ -235,15 +293,18 @@ def show_tile(path, gx, gy, pv, classes):
 
     st.markdown(f"#### Тайл 256px @ ({gx}, {gy})")
     grade_badge(top)
+    show_confidence(probs)
     cols = st.columns([1, 1, 1])
     cols[0].image(rgb(raw), caption="Оригинал тайла", use_container_width=True)
-    cols[1].image(rgb(ov),
-                  caption="Маска: 🟩 обычные · 🟥 тонкие · 🟦 тальк",
-                  use_container_width=True)
+    cols[1].image(
+        rgb(ov),
+        caption="Маска участков: 🟩 рядовые срастания · "
+                "🟥 труднообогатимые срастания · 🟦 тальк",
+        use_container_width=True)
     with cols[2]:
         st.write("**Вероятности сортов** (как на карте)")
         for k, v in sorted(probs.items(), key=lambda x: -x[1]):
-            st.write(f"{k} — {v * 100:.1f}%")
+            st.write(f"{k} — {v * 100:.1f}% · {confidence_level(v)}")
             st.progress(float(v))
 
     # --- Режим «экспертной проверки» (доп. пожелание №1, active learning) ---
@@ -288,12 +349,13 @@ with tab_pano:
 
     if path:
         with st.spinner("Потоковый анализ панорамы… (для гигапикселей до ~1 мин)"):
-            result = run_panorama(path, key, model)
+            result = run_panorama(path, key, model, talc_model)
 
         c1, c2 = st.columns([1, 2])
         with c1:
             st.write("**Преобладающий сорт:**")
             grade_badge(result["dominant"])
+            show_confidence(result["probs"])
             st.caption(f"Сульфиды {result['metrics']['sulfide_pct']}% · "
                        f"рудных тайлов {result['metrics']['ore_tiles']} · "
                        f"{result['seconds']} с")
@@ -310,10 +372,11 @@ with tab_pano:
         ph, pw = gmap.shape[:2]
         DW = 960
         disp = cv2.resize(gmap, (DW, max(1, int(ph * DW / pw))))
+        W, H = result["wh"]
+        disp = draw_click_grid(disp, W, H)           # сетка тайлов — подсказка клика
         coords = streamlit_image_coordinates(disp, key="panomap")
 
         if coords:
-            W, H = result["wh"]
             X = int(coords["x"] / disp.shape[1] * W)
             Y = int(coords["y"] / disp.shape[0] * H)
             tiles = result["tiles"]; classes = result["classes"]

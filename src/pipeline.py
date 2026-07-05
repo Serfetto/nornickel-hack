@@ -19,16 +19,19 @@ from src.preprocess.tiling import iter_tiles, Stitcher
 from src.sulfide.segment import segment_sulfide
 from src.magnetite.segment import segment_magnetite
 from src.talc.segment import segment_talc
+from src.talc.unet import load_talc_unet, predict_talc_mask
 from src.intergrowth.dataset import IMAGENET_MEAN, IMAGENET_STD, CLASS_NAMES
+from src.visual import add_confidence_legend
 
 TILE, OVERLAP, INP = 256, 128, 224   # больше перекрытие -> плавнее карта тайлов
 GATE = 0.12                       # тайл информативен: доля сульфида/талька
 TALC_WIN, TALC_THR = 129, 0.10    # регион талька: >=10% в окне
+TALC_UNET_THR = 0.5               # порог бинаризации вероятности U-Net талька
 COL_ORD = (0, 200, 0)             # обычные — зелёный
 COL_FINE = (0, 0, 220)            # тонкие — красный
 COL_TALC = (220, 0, 0)            # тальк — синий
 GRADE_RU = {"ordinary": "рядовая", "refractory": "труднообогатимая",
-            "talcose": "оталькованная"}
+            "talcose": "оталькованная", "background": "фон/матрица"}
 
 
 @dataclass
@@ -60,6 +63,15 @@ def load_model(path, device=None):
     m.load_state_dict(ck["model"]); m.to(device).eval()
     m._device = device; m._classes = classes
     return m
+
+
+def load_talc_model(path, device=None):
+    """Загружает обученную сегментационную U-Net талька (talc_unet.pt).
+    Возвращает None, если файла нет — тогда пайплайн падает на CV-детектор."""
+    from pathlib import Path
+    if not path or not Path(path).exists():
+        return None
+    return load_talc_unet(path, device=device)
 
 
 @torch.no_grad()
@@ -115,38 +127,57 @@ def talc_regions(talc, win=TALC_WIN, thr=TALC_THR):
 
 def conclusion_text(grade_ru, m, probs):
     conf = int(round(max(probs.values()) * 100))
-    parts = [f"Руда классифицирована как {grade_ru} (уверенность модели {conf}%)."]
+    if conf >= 75:
+        level = "высокая"
+    elif conf >= 55:
+        level = "средняя"
+    else:
+        level = "низкая"
+    parts = [f"Главный вывод: это {grade_ru} руда. "
+             f"Уверенность модели {conf}% ({level})."]
     if grade_ru == "оталькованная":
-        parts.append(f"Присутствуют области талька — {m['talc_pct']}% площади.")
-    parts.append(f"Доля сульфидов — {m['sulfide_pct']}%; среди них тонких срастаний "
-                 f"{m['fine_share']}%, обычных {100 - m['fine_share']}%.")
+        parts.append(f"Модель видит признаки оталькования; синие зоны показывают "
+                     f"вероятные области талька ({m['talc_pct']}% площади).")
+    parts.append(f"Сульфиды занимают {m['sulfide_pct']}% кадра. "
+                 f"Среди сульфидов тонких срастаний {m['fine_share']}%, "
+                 f"обычных {100 - m['fine_share']}%.")
     if grade_ru == "труднообогатимая":
-        parts.append("Сульфиды значительно замещены — преобладают тонкие срастания.")
+        parts.append("Практический смысл: такую руду сложнее обогащать, потому что "
+                     "сульфиды сильнее раздроблены или замещены.")
     elif grade_ru == "рядовая":
-        parts.append("Замещение слабое — преобладают обычные срастания.")
+        parts.append("Практический смысл: руда выглядит более простой для обогащения, "
+                     "потому что преобладают обычные срастания.")
     return " ".join(parts)
 
 
-def analyze(bgr, name, model):
+def analyze(bgr, name, model, talc_model=None):
     proc, _ = preprocess(bgr, name=name, do_denoise=False)
     h, w = proc.shape[:2]
     sulf, _ = segment_sulfide(proc)
     mag, _ = segment_magnetite(proc, sulfide=sulf)
-    talc, _ = segment_talc(proc, sulfide=sulf, magnetite=mag)
+    # Источник маски талька: обученная U-Net (надёжна) либо CV-детектор (fallback).
+    if talc_model is not None:
+        talc, _ = predict_talc_mask(talc_model, proc, thr=TALC_UNET_THR)
+    else:
+        talc, _ = segment_talc(proc, sulfide=sulf, magnetite=mag)
 
     grade_vec, fine_map = _infer(model, proc, sulf, talc)
     fine_map = cv2.GaussianBlur(fine_map, (0, 0), TILE / 3.0)  # убрать «квадраты» тайлов
-    gi = int(grade_vec.argmax())
+    # для одиночного шлифа сорт — из 3 реальных классов (background = «руды нет»,
+    # для целого шлифа не итоговый сорт, а признак; исключаем из выбора).
+    pick = grade_vec.copy()
+    if "background" in model._classes:
+        pick[model._classes.index("background")] = -1.0
+    gi = int(pick.argmax())
     grade_key = model._classes[gi]
     grade_ru = GRADE_RU[grade_key]
     probs = {GRADE_RU[c]: round(float(grade_vec[i]), 3)
              for i, c in enumerate(model._classes)}
 
     talc_reg = talc_regions(talc)                         # тальк как ОБЛАСТИ >=10%
-    # тальк-маску привязываем к МОДЕЛИ: показываем ТОЛЬКО если CNN назвал руду
-    # оталькованной. Иначе CV-детектор ложно красит тёмную матрицу между иглами
-    # как «тальк» (чёрные пятна ≠ тальк).
-    if grade_key != "talcose":
+    # U-Net-тальк надёжен -> показываем как есть. CV-детектор ложно красит тёмную
+    # матрицу между иглами как «тальк», поэтому для него гейтим по сорту CNN.
+    if talc_model is None and grade_key != "talcose":
         talc_reg = np.zeros_like(talc_reg)
 
     fine = (sulf > 0) & (fine_map >= 0.5)
@@ -169,6 +200,7 @@ def analyze(bgr, name, model):
     hm = cv2.applyColorMap((fine_map * 255).astype(np.uint8), cv2.COLORMAP_JET)
     hm = cv2.addWeighted(proc, 0.5, hm, 0.5, 0)
     hm[sulf == 0] = proc[sulf == 0]
+    hm = add_confidence_legend(hm)
 
     return Result(name=name, grade=grade_ru, grade_probs=probs, metrics=m,
                   conclusion=conclusion_text(grade_ru, m, probs),

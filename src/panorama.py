@@ -19,13 +19,15 @@ from PIL import Image
 from src.preprocess.preprocess import apply_clahe, flatten_background
 from src.preprocess.tiling import tile_positions
 from src.intergrowth.dataset import IMAGENET_MEAN, IMAGENET_STD, CLASS_NAMES
+from src.talc.unet import predict_talc_prob
+from src.visual import add_confidence_legend, render_zoned_map
 
 Image.MAX_IMAGE_PIXELS = None
 TILE, INP = 256, 224
 GRADE_RU = {"ordinary": "рядовая", "refractory": "труднообогатимая",
-            "talcose": "оталькованная"}
+            "talcose": "оталькованная", "background": "фон/матрица"}
 GRADE_COL = {"ordinary": (0, 200, 0), "refractory": (0, 0, 220),
-             "talcose": (220, 0, 0)}          # карта регионов: BGR
+             "talcose": (220, 0, 0), "background": (90, 90, 90)}   # карта регионов: BGR
 
 
 def global_thresholds(im, sample_w=2000, sulf_pct=99.0):
@@ -45,9 +47,17 @@ def global_thresholds(im, sample_w=2000, sulf_pct=99.0):
 
 
 @torch.no_grad()
-def analyze_panorama(path, model, plate=2048, overlap=256, preview_w=1600,
-                     gate=0.02, talc_gate=False, talc_tex=14.0, talc_dark_lo=15,
-                     talc_conf=0.6, log=print):
+def analyze_panorama(path, model, talc_model=None, talc_min=0.10,
+                     plate=2048, overlap=256, preview_w=1600,
+                     gate=0.05, sulf_pct=99.5, talc_gate=False, talc_tex=14.0,
+                     talc_dark_lo=15, talc_conf=0.6, log=print):
+    # gate: мин. доля сульфида в тайле, чтобы его классифицировать (иначе матрица);
+    # sulf_pct: перцентиль яркости для порога сульфида t1 (выше -> строже, меньше
+    # ложного сульфида на тёмных панорамах). Оба ужесточают ore-gate без обучения.
+    # talc_model: обученная U-Net талька. Если задана — тайл, названный CNN
+    # talcose, ПОДТВЕРЖДАЕТСЯ сегментатором: тальк в тайле должен занимать
+    # >= talc_min. Иначе это тёмная матрица -> тайл переклассифицируется в
+    # лучший НЕ-talcose сорт (убирает ложный синий на панораме).
     im = Image.open(path)
     W, H = im.size
     dev = model._device
@@ -55,20 +65,21 @@ def analyze_panorama(path, model, plate=2048, overlap=256, preview_w=1600,
     i_talcose = cls.index("talcose") if "talcose" in cls else -1
     mean = torch.tensor(IMAGENET_MEAN, device=dev).view(1, 3, 1, 1)
     std = torch.tensor(IMAGENET_STD, device=dev).view(1, 3, 1, 1)
-    t1, t2 = global_thresholds(im)
+    t1, t2 = global_thresholds(im, sulf_pct=sulf_pct)
     log(f"панорама {W}x{H} ({W*H/1e6:.0f} Мпикс); пороги t1={t1:.0f} t2={t2:.0f}")
 
     sc = preview_w / W
     pw, ph = preview_w, max(1, int(H * sc))
     prev = np.zeros((ph, pw, 3), np.uint8)     # уменьшенный оверлей фаз
-    gmap = np.zeros((ph, pw, 3), np.uint8)     # карта сортов по регионам
-    conf = np.zeros((ph, pw), np.float32)      # карта уверенности (max prob по тайлу)
+    gprob = np.zeros((ph, pw, len(cls)), np.float32)  # накопленные softmax тайлов
 
     acc = dict(sulf=0, mag=0, talc=0, total=0)
     grade_prob = np.zeros(len(cls), np.float64); n_ore = 0
     tile_grade_area = {c: 0 for c in cls}
     tiles = []                                 # (gx, gy, p0, p1, p2) для drill-down
     n_talc_gate = 0; n_talc_hit = 0            # диагностика тального гейта
+    n_talc_reject = 0                          # talcose, отклонённых U-Net-гейтом
+    n_bg = 0                                    # тайлов, названных background (не руда)
 
     ys, xs = tile_positions(H, W, plate, overlap)
     step = plate - overlap
@@ -76,8 +87,10 @@ def analyze_panorama(path, model, plate=2048, overlap=256, preview_w=1600,
     for y in ys:
         for x in xs:
             crop = np.asarray(im.crop((x, y, x + plate, y + plate)).convert("RGB"))
-            bgr = cv2.cvtColor(crop, cv2.COLOR_RGB2BGR)
-            bgr = apply_clahe(flatten_background(bgr))
+            raw_bgr = cv2.cvtColor(crop, cv2.COLOR_RGB2BGR)   # для U-Net талька (обучен на сырых)
+            # тальк-вероятность по плите (U-Net); classifier — на CLAHE-обработанном
+            tprob = predict_talc_prob(talc_model, raw_bgr) if talc_model is not None else None
+            bgr = apply_clahe(flatten_background(raw_bgr))
             gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
             sulf = (gray >= t1)
             mag = (gray >= t2) & (gray < t1)
@@ -110,6 +123,9 @@ def analyze_panorama(path, model, plate=2048, overlap=256, preview_w=1600,
                 p = torch.softmax(model(xb), 1).cpu().numpy()
                 for (tx, ty, is_talc), pv in zip(pos, p):
                     gi = int(pv.argmax()); gname = cls[gi]
+                    if gname == "background":     # 4-й класс: руды нет -> не красим/не считаем
+                        n_bg += 1
+                        continue
                     if is_talc:
                         # тальковый гейт: принимаем тайл, ТОЛЬКО если CNN уверенно
                         # назвал его talcose. Иначе это тёмная матрица -> выброс
@@ -117,14 +133,23 @@ def analyze_panorama(path, model, plate=2048, overlap=256, preview_w=1600,
                         if gname != "talcose" or float(pv[i_talcose]) < talc_conf:
                             continue
                         n_talc_gate += 1; n_talc_hit += 1
-                    grade_prob += pv; n_ore += 1
+                    # U-Net-гейт талька: talcose подтверждаем сегментатором.
+                    pv_use = pv
+                    if talc_model is not None and gname == "talcose" and i_talcose >= 0:
+                        tt = tprob[ty:ty+TILE, tx:tx+TILE]
+                        if float((tt >= 0.5).mean()) < talc_min:
+                            # U-Net не видит талька -> не оталькованная: убираем
+                            # тальк-массу и берём лучший из ordinary/refractory.
+                            pv_use = pv.copy(); pv_use[i_talcose] = 0.0
+                            gname = cls[int(pv_use.argmax())]
+                            n_talc_reject += 1
+                    grade_prob += pv_use; n_ore += 1
                     tile_grade_area[gname] += 1
-                    tiles.append((x + tx, y + ty, *[float(v) for v in pv]))
-                    # закрасить регион на карте сортов
+                    tiles.append((x + tx, y + ty, *[float(v) for v in pv_use]))
+                    # накопить softmax тайла в превью-разрешении (гладкий рендер потом)
                     X0 = int((x + tx) * sc); Y0 = int((y + ty) * sc)
                     X1 = int((x + tx + TILE) * sc); Y1 = int((y + ty + TILE) * sc)
-                    gmap[Y0:Y1, X0:X1] = GRADE_COL[gname]
-                    conf[Y0:Y1, X0:X1] = float(pv.max())    # уверенность тайла
+                    gprob[Y0:Y1, X0:X1, :] += pv_use
 
             # уменьшенный превью-оверлей (сульфид зелёным для наглядности)
             ov = bgr.copy(); ov[sulf] = (0.5*ov[sulf] + 0.5*np.array([0, 200, 0])).astype(np.uint8)
@@ -146,15 +171,23 @@ def analyze_panorama(path, model, plate=2048, overlap=256, preview_w=1600,
         metrics["talc_gate_tiles"] = n_talc_gate     # тайлов добавил тальковый гейт
         metrics["talc_gate_talcose"] = n_talc_hit    # из них CNN назвал оталькованными
         log(f"тальковый гейт: +{n_talc_gate} тайлов, из них talcose {n_talc_hit}")
-    # мягкое наложение карты сортов на превью
-    blend = prev.copy()
-    m = gmap.any(2)
-    blend[m] = (0.45*prev[m] + 0.55*gmap[m]).astype(np.uint8)
-    # карта уверенности: нормируем [0.34..1] -> JET (синее спорно, красное уверенно)
-    cn = np.clip((conf - 0.34) / 0.66, 0, 1)
+    if "background" in cls:
+        metrics["background_tiles"] = n_bg           # тайлов «руды нет» (не крашены)
+        log(f"background-гейт: пропущено тайлов-матрицы {n_bg}")
+    if talc_model is not None:
+        metrics["talc_unet_rejected"] = n_talc_reject  # talcose, снятых U-Net-гейтом
+        log(f"U-Net-гейт талька: отклонено talcose-тайлов {n_talc_reject} "
+            f"(порог талька в тайле {talc_min:.0%})")
+    # гладкая карта сортов: заливка по уверенности + сглаженные контуры зон + подписи
+    tile_px = TILE * sc                                  # размер тайла в пикселях превью
+    blend, lab, confs, m = render_zoned_map(
+        prev, gprob, cls, GRADE_COL, GRADE_RU, breakdown, tile_px, smooth=False)
+    # карта уверенности из СГЛАЖЕННОГО поля: [0.34..1] -> JET (синее спорно, красное уверенно)
+    cn = np.clip((confs - 0.34) / 0.66, 0, 1)
     cheat = cv2.applyColorMap((cn * 255).astype(np.uint8), cv2.COLORMAP_JET)
     conf_vis = prev.copy()
     conf_vis[m] = (0.45*prev[m] + 0.55*cheat[m]).astype(np.uint8)
+    conf_vis = add_confidence_legend(conf_vis)
     return dict(dominant=GRADE_RU[dom], probs={GRADE_RU[c]: round(float(grade_vec[i]), 3)
                for i, c in enumerate(cls)}, breakdown=breakdown, metrics=metrics,
                grade_map=blend, conf_map=conf_vis, preview=prev, seconds=round(time.time()-t0, 1),

@@ -11,6 +11,7 @@ EDA по датасету Задачи 3 «Скажи мне, кто твой ш
 """
 import argparse
 import hashlib
+import os
 import re
 import sys
 from collections import Counter, defaultdict
@@ -78,7 +79,8 @@ def main():
     args = ap.parse_args()
 
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-    base = Path(cfg["base"])
+    # NORNICK_DATA (env) переопределяет base из конфига — используется в Docker.
+    base = Path(os.environ.get("NORNICK_DATA", cfg["base"]))
     out_dir = Path(cfg["outputs"]) / "eda"
     out_dir.mkdir(parents=True, exist_ok=True)
 

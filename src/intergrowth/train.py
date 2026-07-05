@@ -97,6 +97,8 @@ def main():
     ap.add_argument("--classes", default=",".join(CLASS_NAMES),
                     help="список сортов через запятую; напр. ordinary,refractory")
     ap.add_argument("--name", default=None, help="имя файла весов (по умолчанию авто)")
+    ap.add_argument("--select-metric", choices=["img_f1", "tile_f1"], default="img_f1",
+                    help="по какой метрике сохранять лучший чекпоинт")
     args = ap.parse_args()
 
     classes = [c.strip() for c in args.classes.split(",") if c.strip()]
@@ -145,15 +147,16 @@ def main():
               f"{time.time()-t0:.0f}c")
         hist.append(dict(epoch=ep, loss=running/max(1, len(trl)),
                          **{k: v for k, v in m.items() if k != "conf"}))
-        if m["img_f1"] > best:
-            best = m["img_f1"]
+        score = m[args.select_metric]
+        if score > best:
+            best = score
             torch.save({"model": model.state_dict(), "arch": "efficientnet_b0",
                         "classes": classes, "size": args.size, "metrics": m},
                        out / ckpt_name)
-            print(f"    ↑ сохранил (macroF1={best:.3f})  conf={m['conf']}")
+            print(f"    ↑ сохранил ({args.select_metric}={best:.3f})  conf={m['conf']}")
 
     pd.DataFrame(hist).to_csv(out / f"train_{nc}cls_history.csv", index=False)
-    print(f"\nЛучший val image macro-F1: {best:.3f}\nВеса: {out/ckpt_name}")
+    print(f"\nЛучшая val метрика {args.select_metric}: {best:.3f}\nВеса: {out/ckpt_name}")
 
 
 if __name__ == "__main__":
